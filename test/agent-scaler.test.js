@@ -31,7 +31,7 @@ jest.mock("@aws-sdk/node-http-handler", () => ({
   NodeHttpHandler: class {}
 }), { virtual: true });
 
-const { StandbyCredit, tick } = require("../lambdas/agent-scaler/app");
+const { StandbyCredit, determineStandbyAwareSize, tick } = require("../lambdas/agent-scaler/app");
 
 const MINUTE = 60 * 1000;
 const NOW = Date.parse("2026-12-03T15:20:18Z");
@@ -239,6 +239,40 @@ describe("standby-aware scaling", () => {
     await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
 
     expect(desiredSetTo(autoScaling)).toEqual([3]);
+  });
+
+  test("credit does not take the target below min", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 5,
+      max: 20,
+      desired: 5,
+      instances: instances(["i-10", "i-11", "i-12", "i-13", "i-14"], ["i-01", "i-02", "i-03"]),
+      activities: [enterStandby("i-01", 5), enterStandby("i-02", 5), enterStandby("i-03", 5)]
+    });
+
+    mockSemaphoreJobs({ queued: 1, running: 5 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(desiredSetTo(autoScaling)).toEqual([]);
+    expect(autoScaling.asg.DesiredCapacity).toBe(5);
+    expect(determineStandbyAwareSize(6, 5, 20, 3, 3)).toBe(5);
+  });
+
+  test("a cap below min leaves desired alone", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 3,
+      max: 4,
+      desired: 3,
+      instances: instances(["i-10", "i-11", "i-12"], ["i-01", "i-02"]),
+      activities: [enterStandby("i-01", 5), enterStandby("i-02", 5)]
+    });
+
+    mockSemaphoreJobs({ queued: 6, running: 3 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(desiredSetTo(autoScaling)).toEqual([]);
+    expect(autoScaling.asg.DesiredCapacity).toBe(3);
+    expect(determineStandbyAwareSize(4, 3, 4, 2, 2)).toBe(2);
   });
 
   test("never lowers desired", async () => {
