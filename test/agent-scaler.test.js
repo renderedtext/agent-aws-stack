@@ -88,7 +88,29 @@ function exitStandby(id, minutesAgo) {
   };
 }
 
-function fakeAutoScaling({ min, max, desired, instances, activities = [], activitiesError = null, activitiesResponse = null }) {
+function launchFailure(minutesAgo) {
+  return {
+    Description: "Launching a new EC2 instance.  Status Reason: Insufficient capacity.",
+    StartTime: new Date(NOW - minutesAgo * MINUTE)
+  };
+}
+
+// Each page's NextToken is the index of the page after it.
+function pagedActivities(pages, errorOnPage) {
+  return command => {
+    const page = Number(command.input.NextToken || 0);
+    if (page === errorOnPage) {
+      return [new Error("Rate exceeded")];
+    }
+    const response = { Activities: pages[page] };
+    if (page + 1 < pages.length) {
+      response.NextToken = String(page + 1);
+    }
+    return [null, response];
+  };
+}
+
+function fakeAutoScaling({ min, max, desired, instances, activities = [], activitiesError = null, activitiesResponse = null, describeActivities = null }) {
   const asg = {
     AutoScalingGroupName: "test-asg",
     MinSize: min,
@@ -109,7 +131,11 @@ function fakeAutoScaling({ min, max, desired, instances, activities = [], activi
           callback(null, { AutoScalingGroups: [asg] });
           break;
         case "DescribeScalingActivities":
-          activitiesError ? callback(activitiesError) : callback(null, activitiesResponse || { Activities: activities });
+          if (describeActivities) {
+            callback(...describeActivities(command));
+          } else {
+            activitiesError ? callback(activitiesError) : callback(null, activitiesResponse || { Activities: activities });
+          }
           break;
         case "SetDesiredCapacity":
           asg.DesiredCapacity = command.input.DesiredCapacity;
@@ -194,7 +220,7 @@ describe("standby-aware scaling", () => {
     expect(desiredSetTo(autoScaling)).toEqual([]);
   });
 
-  test("a Standby host with no EnterStandby in the activity page is not credited", async () => {
+  test("a Standby host with no EnterStandby in the scaling activities is not credited", async () => {
     const autoScaling = fakeAutoScaling({
       min: 0,
       max: 5,
@@ -462,6 +488,93 @@ describe("standby-aware scaling API calls", () => {
 
     expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(1);
     expect(desiredSetTo(autoScaling)).toEqual([]);
+  });
+});
+
+describe("standby-aware scaling activity pages", () => {
+  const fullPage = minutesAgo => Array.from({ length: 100 }, () => launchFailure(minutesAgo));
+
+  test("credits a host whose EnterStandby is on a later page", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 0,
+      max: 10,
+      desired: 0,
+      instances: instances([], ["i-01"]),
+      describeActivities: pagedActivities([fullPage(1), [enterStandby("i-01", 10)]])
+    });
+
+    mockSemaphoreJobs({ queued: 1, running: 0 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(desiredSetTo(autoScaling)).toEqual([]);
+    expect(autoScaling.callsTo("DescribeScalingActivities").map(command => command.input)).toEqual([
+      { AutoScalingGroupName: "test-asg", MaxRecords: 100 },
+      { AutoScalingGroupName: "test-asg", MaxRecords: 100, NextToken: "1" }
+    ]);
+  });
+
+  test("stops reading once every Standby host is found", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 0,
+      max: 10,
+      desired: 0,
+      instances: instances([], ["i-01"]),
+      describeActivities: pagedActivities([[enterStandby("i-01", 2), ...fullPage(3)], fullPage(4)])
+    });
+
+    mockSemaphoreJobs({ queued: 1, running: 0 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(1);
+  });
+
+  test("stops reading once a page reaches past the credit window", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 0,
+      max: 10,
+      desired: 0,
+      instances: instances([], ["i-01"]),
+      describeActivities: pagedActivities([[...fullPage(1), launchFailure(31)], fullPage(32)])
+    });
+
+    mockSemaphoreJobs({ queued: 1, running: 0 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(1);
+    expect(desiredSetTo(autoScaling)).toEqual([1]);
+  });
+
+  test("reads at most five pages", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 0,
+      max: 10,
+      desired: 0,
+      instances: instances([], ["i-01"]),
+      describeActivities: pagedActivities([...Array(5).fill(fullPage(1)), [enterStandby("i-01", 2)]])
+    });
+
+    mockSemaphoreJobs({ queued: 1, running: 0 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(5);
+    expect(desiredSetTo(autoScaling)).toEqual([1]);
+  });
+
+  test("a failed read of a later page credits no host", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 0,
+      max: 10,
+      desired: 0,
+      instances: instances([], ["i-01", "i-02"]),
+      describeActivities: pagedActivities([[enterStandby("i-01", 2), ...fullPage(3)], fullPage(4)], 1)
+    });
+
+    mockSemaphoreJobs({ queued: 2, running: 0 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(2);
+    expect(desiredSetTo(autoScaling)).toEqual([2]);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("not credited this invocation"), expect.any(Error));
   });
 });
 

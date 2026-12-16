@@ -76,49 +76,71 @@ function describeAsg(autoScalingClient, stackName, includeStandby) {
 
 const STANDBY_LIFECYCLE_STATES = ["Entering:Standby", "Standby"];
 const ENTER_STANDBY_DESCRIPTION = /^Moving EC2 instance to Standby: (i-[0-9a-f]+)$/;
+// A busy group can log more than one page of activities within the credit window. The page
+// limit bounds the API calls one invocation makes.
+const MAX_ACTIVITY_PAGES = 5;
 
-/**
- * Reads when each Standby instance last entered Standby from the newest page of
- * scaling activities. An instance whose entry is older than that page maps to null.
- */
-function readEnterStandbyTimes(autoScalingClient, asgName, standbyInstanceIds) {
-  console.log(`Reading EnterStandby times for '${asgName}'...`);
-
-  const enteredAt = new Map(standbyInstanceIds.map(id => [id, null]));
+function describeScalingActivitiesPage(autoScalingClient, asgName, nextToken) {
   const params = {
     AutoScalingGroupName: asgName,
     MaxRecords: 100
   };
+  if (nextToken) {
+    params.NextToken = nextToken;
+  }
 
-  return new Promise(function(resolve) {
+  return new Promise(function(resolve, reject) {
     const command = new DescribeScalingActivitiesCommand(params);
-    // The SDK swallows a throw from this callback, so it must always resolve.
     autoScalingClient.send(command, function(err, data) {
-      try {
-        if (err) {
-          throw err;
-        }
-
-        // Activities come newest first, so the first match is the latest entry.
-        (data.Activities || []).forEach(activity => {
-          const match = ENTER_STANDBY_DESCRIPTION.exec(activity.Description || "");
-          if (match && enteredAt.get(match[1]) === null) {
-            enteredAt.set(match[1], new Date(activity.StartTime).getTime());
-          }
-        });
-
-        const unknown = standbyInstanceIds.filter(id => enteredAt.get(id) === null);
-        if (unknown.length > 0) {
-          console.log(`No EnterStandby activity in the newest page for ${unknown.join(", ")} - not credited`);
-        }
-      } catch (e) {
-        enteredAt.forEach((_, id) => enteredAt.set(id, null));
-        console.error(`Error reading EnterStandby times for '${asgName}' - ${standbyInstanceIds.join(", ")} not credited this invocation: `, e);
+      if (err) {
+        reject(err);
+      } else {
+        resolve(data || {});
       }
-
-      resolve(enteredAt);
     });
   });
+}
+
+/**
+ * Reads when each Standby instance last entered Standby, paging through scaling activities
+ * until every instance is found, the activities reach past the credit window, or the page
+ * limit. An instance whose entry was not found maps to null.
+ */
+async function readEnterStandbyTimes(autoScalingClient, asgName, standbyInstanceIds, windowStart) {
+  console.log(`Reading EnterStandby times for '${asgName}'...`);
+
+  const enteredAt = new Map(standbyInstanceIds.map(id => [id, null]));
+  const unknown = () => standbyInstanceIds.filter(id => enteredAt.get(id) === null);
+  try {
+    let nextToken = null;
+    for (let page = 0; page < MAX_ACTIVITY_PAGES; page++) {
+      const data = await describeScalingActivitiesPage(autoScalingClient, asgName, nextToken);
+      const activities = data.Activities || [];
+
+      // Activities come newest first, so the first match is the latest entry.
+      activities.forEach(activity => {
+        const match = ENTER_STANDBY_DESCRIPTION.exec(activity.Description || "");
+        if (match && enteredAt.get(match[1]) === null) {
+          enteredAt.set(match[1], new Date(activity.StartTime).getTime());
+        }
+      });
+
+      nextToken = data.NextToken;
+      const oldest = activities.length > 0 ? new Date(activities[activities.length - 1].StartTime).getTime() : null;
+      if (unknown().length === 0 || !nextToken || oldest === null || oldest < windowStart) {
+        break;
+      }
+    }
+
+    if (unknown().length > 0) {
+      console.log(`No EnterStandby activity within the credit window for ${unknown().join(", ")} - not credited`);
+    }
+  } catch (e) {
+    enteredAt.forEach((_, id) => enteredAt.set(id, null));
+    console.error(`Error reading EnterStandby times for '${asgName}' - ${standbyInstanceIds.join(", ")} not credited this invocation: `, e);
+  }
+
+  return enteredAt;
 }
 
 /**
@@ -142,7 +164,7 @@ class StandbyCredit {
 
     if (this.enteredAt === null) {
       this.readAt = now;
-      this.enteredAt = await readEnterStandbyTimes(this.autoScalingClient, asgName, standbyInstanceIds);
+      this.enteredAt = await readEnterStandbyTimes(this.autoScalingClient, asgName, standbyInstanceIds, now - this.creditMs);
     }
 
     return standbyInstanceIds.filter(id => {
