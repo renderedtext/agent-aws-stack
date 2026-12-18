@@ -841,6 +841,66 @@ describe("scaler lambda", () => {
     });
   })
 
+  test("standby-aware scaling is off by default", () => {
+    const template = createTemplate(basicArgumentStore());
+    const policies = template.findResources("AWS::IAM::Policy", {
+      Properties: { PolicyName: "test-stack-scaler-lambda-policy" }
+    });
+
+    const actions = Object.values(policies)[0].Properties.PolicyDocument.Statement.flatMap(s => s.Action);
+    expect(actions).toContain("autoscaling:DescribeAutoScalingGroups");
+    expect(actions).not.toContain("autoscaling:DescribeScalingActivities");
+  })
+
+  test("standby-aware scaling sets its variables and can read scaling activities", () => {
+    const argumentStore = basicArgumentStore();
+    argumentStore.set("SEMAPHORE_AGENT_STANDBY_AWARE_SCALING", "true");
+    argumentStore.set("SEMAPHORE_AGENT_STANDBY_CREDIT_SECONDS", "2400");
+
+    const template = createTemplate(argumentStore);
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Description: "Dynamically scale Semaphore agents based on jobs demand",
+      Environment: {
+        Variables: Match.objectEquals({
+          SEMAPHORE_AGENT_TOKEN_PARAMETER_NAME: "test-token",
+          SEMAPHORE_AGENT_STACK_NAME: "test-stack",
+          SEMAPHORE_ENDPOINT: "test.semaphoreci.com",
+          SEMAPHORE_AGENT_OVERPROVISION_STRATEGY: "none",
+          SEMAPHORE_AGENT_OVERPROVISION_FACTOR: "0",
+          SEMAPHORE_AGENT_STANDBY_AWARE_SCALING: "true",
+          SEMAPHORE_AGENT_STANDBY_CREDIT_SECONDS: "2400"
+        })
+      }
+    });
+
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyName: "test-stack-scaler-lambda-policy",
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          {
+            Action: "autoscaling:DescribeScalingActivities",
+            Effect: "Allow",
+            Resource: "*"
+          }
+        ])
+      }
+    });
+  })
+
+  test.each(["", "-1", "20m", "1.5"])("standby-aware scaling rejects credit seconds '%s'", (value) => {
+    const argumentStore = basicArgumentStore();
+    argumentStore.set("SEMAPHORE_AGENT_STANDBY_AWARE_SCALING", "true");
+    argumentStore.set("SEMAPHORE_AGENT_STANDBY_CREDIT_SECONDS", value);
+    expect(() => argumentStore.validateStandbyCreditSeconds()).toThrow("SEMAPHORE_AGENT_STANDBY_CREDIT_SECONDS must be a non-negative integer")
+  })
+
+  test.each(["0", "1800"])("standby-aware scaling accepts credit seconds '%s'", (value) => {
+    const argumentStore = basicArgumentStore();
+    argumentStore.set("SEMAPHORE_AGENT_STANDBY_AWARE_SCALING", "true");
+    argumentStore.set("SEMAPHORE_AGENT_STANDBY_CREDIT_SECONDS", value);
+    expect(() => argumentStore.validateStandbyCreditSeconds()).not.toThrow()
+  })
+
   test("it can be disabled", () => {
     const argumentStore = basicArgumentStore();
     argumentStore.set("SEMAPHORE_AGENT_USE_DYNAMIC_SCALING", "false");

@@ -2,7 +2,7 @@ const https = require('https');
 const utils = require("util");
 const { Agent } = require("https");
 const { SSMClient, GetParameterCommand } = require("@aws-sdk/client-ssm");
-const { AutoScalingClient, DescribeAutoScalingGroupsCommand, SetDesiredCapacityCommand } = require("@aws-sdk/client-auto-scaling");
+const { AutoScalingClient, DescribeAutoScalingGroupsCommand, DescribeScalingActivitiesCommand, SetDesiredCapacityCommand } = require("@aws-sdk/client-auto-scaling");
 const { CloudWatchClient, PutMetricDataCommand } = require("@aws-sdk/client-cloudwatch");
 const { NodeHttpHandler } = require("@aws-sdk/node-http-handler");
 
@@ -30,7 +30,7 @@ function getAgentTypeToken(ssmClient, tokenParameterName) {
   });
 }
 
-function describeAsg(autoScalingClient, stackName) {
+function describeAsg(autoScalingClient, stackName, includeStandby) {
   console.log(`Describing asg for '${stackName}'...`);
 
   const params = {
@@ -54,16 +54,128 @@ function describeAsg(autoScalingClient, stackName) {
           reject(`Could not find asg for stack '${stackName}'`);
         } else {
           let asg = autoScalingGroups[0];
-          resolve({
+          let state = {
             name: asg.AutoScalingGroupName,
             desiredCapacity: asg.DesiredCapacity,
             maxSize: asg.MaxSize,
             minSize: asg.MinSize
-          });
+          };
+
+          if (includeStandby) {
+            state.standbyInstanceIds = (asg.Instances || [])
+              .filter(instance => STANDBY_LIFECYCLE_STATES.includes(instance.LifecycleState))
+              .map(instance => instance.InstanceId);
+          }
+
+          resolve(state);
         }
       }
     });
   });
+}
+
+const STANDBY_LIFECYCLE_STATES = ["Entering:Standby", "Standby"];
+const ENTER_STANDBY_DESCRIPTION = /^Moving EC2 instance to Standby: (i-[0-9a-f]+)$/;
+// A busy group can log more than one page of activities within the credit window. The page
+// limit bounds the API calls one invocation makes.
+const MAX_ACTIVITY_PAGES = 5;
+
+function describeScalingActivitiesPage(autoScalingClient, asgName, nextToken) {
+  const params = {
+    AutoScalingGroupName: asgName,
+    MaxRecords: 100
+  };
+  if (nextToken) {
+    params.NextToken = nextToken;
+  }
+
+  return new Promise(function(resolve, reject) {
+    const command = new DescribeScalingActivitiesCommand(params);
+    autoScalingClient.send(command, function(err, data) {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(data || {});
+      }
+    });
+  });
+}
+
+/**
+ * Reads when each Standby instance last entered Standby, paging through scaling activities
+ * until every instance is found, the activities reach past the credit window, or the page
+ * limit. An instance whose entry was not found maps to null.
+ */
+async function readEnterStandbyTimes(autoScalingClient, asgName, standbyInstanceIds, windowStart) {
+  console.log(`Reading EnterStandby times for '${asgName}'...`);
+
+  const enteredAt = new Map(standbyInstanceIds.map(id => [id, null]));
+  const unknown = () => standbyInstanceIds.filter(id => enteredAt.get(id) === null);
+  try {
+    let nextToken = null;
+    let searched = "within the credit window";
+    for (let page = 0; page < MAX_ACTIVITY_PAGES; page++) {
+      const data = await describeScalingActivitiesPage(autoScalingClient, asgName, nextToken);
+      const activities = data.Activities || [];
+
+      // Activities come newest first, so the first match is the latest entry.
+      activities.forEach(activity => {
+        const match = ENTER_STANDBY_DESCRIPTION.exec(activity.Description || "");
+        if (match && enteredAt.get(match[1]) === null) {
+          enteredAt.set(match[1], new Date(activity.StartTime).getTime());
+        }
+      });
+
+      nextToken = data.NextToken;
+      const oldest = activities.length > 0 ? new Date(activities[activities.length - 1].StartTime).getTime() : null;
+      if (unknown().length === 0 || !nextToken || oldest === null || oldest < windowStart) {
+        break;
+      }
+      if (page === MAX_ACTIVITY_PAGES - 1) {
+        searched = `in the newest ${MAX_ACTIVITY_PAGES} pages of activities`;
+      }
+    }
+
+    if (unknown().length > 0) {
+      console.log(`No EnterStandby activity ${searched} for ${unknown().join(", ")} - not credited`);
+    }
+  } catch (e) {
+    enteredAt.forEach((_, id) => enteredAt.set(id, null));
+    console.error(`Error reading EnterStandby times for '${asgName}' - ${standbyInstanceIds.join(", ")} not credited this invocation: `, e);
+  }
+
+  return enteredAt;
+}
+
+/**
+ * Counts Standby instances that entered Standby within the credit window.
+ * Entry times are read once per invocation, on the first tick that sees a Standby
+ * instance, to keep ASG API calls down. An instance that enters Standby after that
+ * read did so during this invocation, so it is timed from the read.
+ */
+class StandbyCredit {
+  constructor(autoScalingClient, creditSeconds) {
+    this.autoScalingClient = autoScalingClient;
+    this.creditMs = creditSeconds * 1000;
+    this.enteredAt = null;
+    this.readAt = null;
+  }
+
+  async creditedCount(asgName, standbyInstanceIds, now) {
+    if (standbyInstanceIds.length === 0) {
+      return 0;
+    }
+
+    if (this.enteredAt === null) {
+      this.readAt = now;
+      this.enteredAt = await readEnterStandbyTimes(this.autoScalingClient, asgName, standbyInstanceIds, now - this.creditMs);
+    }
+
+    return standbyInstanceIds.filter(id => {
+      const enteredAt = this.enteredAt.has(id) ? this.enteredAt.get(id) : this.readAt;
+      return enteredAt !== null && now - enteredAt < this.creditMs;
+    }).length;
+  }
 }
 
 function setAsgDesiredCapacity(autoScalingClient, asgName, desiredCapacity) {
@@ -208,13 +320,35 @@ function determineNewSize(totalJobs, min, max, overprovisionStrategy, overprovis
   return newSize;
 }
 
-const scaleUpIfNeeded = async (autoScalingClient, asgName, occupancy, asg, overprovisionStrategy, overprovisionFactor) => {
+/**
+ * Standby instances sit outside desired capacity, and ExitStandby adds them back to it,
+ * which AWS rejects once desired is at max. Capping desired at max minus every Standby
+ * instance keeps room for each one to return. Crediting the recent ones stops launches
+ * for demand they are about to absorb.
+ */
+function determineStandbyAwareSize(newSize, min, max, standbyCount, creditedCount) {
+  const target = Math.max(min, newSize - creditedCount);
+  const cap = max - standbyCount;
+  console.log(`Standby-aware scaling: ${standbyCount} in Standby, ${creditedCount} credited - target is ${target}, cap is ${cap}`);
+  if (cap < target) {
+    console.warn(`Standby instances hold ${target - cap} launch(es) back: target ${target} is above the cap of ${cap}`);
+  }
+
+  return Math.min(target, cap);
+}
+
+const scaleUpIfNeeded = async (autoScalingClient, asgName, occupancy, asg, overprovisionStrategy, overprovisionFactor, standbyCredit) => {
   const totalJobs = Object.keys(occupancy).reduce((count, state) => count + occupancy[state], 0);
 
   console.log(`Agent type occupancy: `, occupancy);
   console.log(`Current asg state: `, asg);
 
-  const newSize = determineNewSize(totalJobs, asg.minSize, asg.maxSize, overprovisionStrategy, overprovisionFactor);
+  let newSize = determineNewSize(totalJobs, asg.minSize, asg.maxSize, overprovisionStrategy, overprovisionFactor);
+  if (standbyCredit) {
+    const creditedCount = await standbyCredit.creditedCount(asgName, asg.standbyInstanceIds, Date.now());
+    newSize = determineStandbyAwareSize(newSize, asg.minSize, asg.maxSize, asg.standbyInstanceIds.length, creditedCount);
+  }
+
   if (newSize > asg.desiredCapacity) {
     await setAsgDesiredCapacity(autoScalingClient, asgName, newSize);
     console.log(`Successfully scaled up '${asg.name}'.`);
@@ -231,12 +365,12 @@ function epochSeconds() {
   return Math.round(Date.now() / 1000);
 }
 
-const tick = async (agentTypeToken, stackName, autoScalingClient, cloudwatchClient, semaphoreEndpoint, overprovisionStrategy, overprovisionFactor) => {
+const tick = async (agentTypeToken, stackName, autoScalingClient, cloudwatchClient, semaphoreEndpoint, overprovisionStrategy, overprovisionFactor, standbyCredit) => {
   try {
     const metrics = await getAgentTypeMetrics(agentTypeToken, semaphoreEndpoint);
     await publishOccupancyMetrics(cloudwatchClient, stackName, metrics);
-    const asg = await describeAsg(autoScalingClient, stackName);
-    await scaleUpIfNeeded(autoScalingClient, asg.name, metrics.jobs, asg, overprovisionStrategy, overprovisionFactor);
+    const asg = await describeAsg(autoScalingClient, stackName, Boolean(standbyCredit));
+    await scaleUpIfNeeded(autoScalingClient, asg.name, metrics.jobs, asg, overprovisionStrategy, overprovisionFactor, standbyCredit);
   } catch (e) {
     console.error("Error fetching occupancy", e);
   }
@@ -318,6 +452,10 @@ exports.handler = async (event, context, callback) => {
     }),
   });
 
+  const standbyCredit = process.env.SEMAPHORE_AGENT_STANDBY_AWARE_SCALING === "true"
+    ? new StandbyCredit(autoScalingClient, parseInt(process.env.SEMAPHORE_AGENT_STANDBY_CREDIT_SECONDS))
+    : null;
+
   /**
    * The interval between ticks.
    * This is required because the smallest unit for a scheduled lambda is 1 minute.
@@ -332,7 +470,7 @@ exports.handler = async (event, context, callback) => {
     const agentTypeToken = await getAgentTypeToken(ssmClient, agentTokenParameterName);
 
     while (true) {
-      await tick(agentTypeToken, stackName, autoScalingClient, cloudwatchClient, semaphoreEndpoint, overprovisionStrategy, overprovisionFactor);
+      await tick(agentTypeToken, stackName, autoScalingClient, cloudwatchClient, semaphoreEndpoint, overprovisionStrategy, overprovisionFactor, standbyCredit);
 
       // Check if we will hit the timeout before sleeping.
       // We include a worst-case scenario for the next tick duration (5s) here too,
@@ -358,3 +496,7 @@ exports.handler = async (event, context, callback) => {
     }
   }
 };
+exports.determineNewSize = determineNewSize;
+exports.determineStandbyAwareSize = determineStandbyAwareSize;
+exports.StandbyCredit = StandbyCredit;
+exports.tick = tick;
