@@ -232,6 +232,7 @@ describe("standby-aware scaling", () => {
     mockSemaphoreJobs({ queued: 1, running: 0 });
     await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
 
+    expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(1);
     expect(desiredSetTo(autoScaling)).toEqual([1]);
   });
 
@@ -558,6 +559,7 @@ describe("standby-aware scaling activity pages", () => {
 
     expect(autoScaling.callsTo("DescribeScalingActivities")).toHaveLength(5);
     expect(desiredSetTo(autoScaling)).toEqual([1]);
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining("in the newest 5 pages of activities for i-01"));
   });
 
   test("a failed read of a later page credits no host", async () => {

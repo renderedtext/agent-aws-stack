@@ -113,6 +113,7 @@ async function readEnterStandbyTimes(autoScalingClient, asgName, standbyInstance
   const unknown = () => standbyInstanceIds.filter(id => enteredAt.get(id) === null);
   try {
     let nextToken = null;
+    let searched = "within the credit window";
     for (let page = 0; page < MAX_ACTIVITY_PAGES; page++) {
       const data = await describeScalingActivitiesPage(autoScalingClient, asgName, nextToken);
       const activities = data.Activities || [];
@@ -130,10 +131,13 @@ async function readEnterStandbyTimes(autoScalingClient, asgName, standbyInstance
       if (unknown().length === 0 || !nextToken || oldest === null || oldest < windowStart) {
         break;
       }
+      if (page === MAX_ACTIVITY_PAGES - 1) {
+        searched = `in the newest ${MAX_ACTIVITY_PAGES} pages of activities`;
+      }
     }
 
     if (unknown().length > 0) {
-      console.log(`No EnterStandby activity within the credit window for ${unknown().join(", ")} - not credited`);
+      console.log(`No EnterStandby activity ${searched} for ${unknown().join(", ")} - not credited`);
     }
   } catch (e) {
     enteredAt.forEach((_, id) => enteredAt.set(id, null));
