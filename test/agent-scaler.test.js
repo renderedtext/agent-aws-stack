@@ -69,7 +69,7 @@ function instances(inService, standby, enteringStandby = []) {
   return [
     ...inService.map(id => ({ InstanceId: id, LifecycleState: "InService" })),
     ...standby.map(id => ({ InstanceId: id, LifecycleState: "Standby" })),
-    ...enteringStandby.map(id => ({ InstanceId: id, LifecycleState: "Entering:Standby" }))
+    ...enteringStandby.map(id => ({ InstanceId: id, LifecycleState: "EnteringStandby" }))
   ];
 }
 
@@ -349,6 +349,21 @@ describe("standby-aware scaling", () => {
     await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
 
     expect(desiredSetTo(autoScaling)).toEqual([3]);
+  });
+
+  test("a host entering Standby is credited", async () => {
+    const autoScaling = fakeAutoScaling({
+      min: 0,
+      max: 5,
+      desired: 0,
+      instances: instances([], [], ["i-01"]),
+      activities: [enterStandby("i-01", 0)]
+    });
+
+    mockSemaphoreJobs({ queued: 1, running: 0 });
+    await runTick(autoScaling, new StandbyCredit(autoScaling, 1800));
+
+    expect(desiredSetTo(autoScaling)).toEqual([]);
   });
 
   test("the cap counts hosts entering Standby", async () => {

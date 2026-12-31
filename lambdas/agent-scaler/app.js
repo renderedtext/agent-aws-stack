@@ -74,7 +74,7 @@ function describeAsg(autoScalingClient, stackName, includeStandby) {
   });
 }
 
-const STANDBY_LIFECYCLE_STATES = ["Entering:Standby", "Standby"];
+const STANDBY_LIFECYCLE_STATES = ["EnteringStandby", "Standby"];
 const ENTER_STANDBY_DESCRIPTION = /^Moving EC2 instance to Standby: (i-[0-9a-f]+)$/;
 // A busy group can log more than one page of activities within the credit window. The page
 // limit bounds the API calls one invocation makes.
